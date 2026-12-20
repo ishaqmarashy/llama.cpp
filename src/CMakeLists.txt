@@ -52,6 +52,11 @@ add_library(llama
             ${LLAMA_MODELS_SOURCES}
             )
 
+option(LLAMA_MOE_CACHE_EVENTS "Enable opt-in MoE cache event diagnostics" OFF)
+if (LLAMA_MOE_CACHE_EVENTS)
+    target_compile_definitions(llama PRIVATE LLAMA_MOE_CACHE_EVENTS)
+endif()
+
 set_target_properties(llama PROPERTIES
     VERSION ${LLAMA_VERSION_BASE}
     SOVERSION ${LLAMA_VERSION_MAJOR}
