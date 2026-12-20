@@ -270,11 +270,12 @@ class Fixtures(unittest.TestCase):
                         request_id=None, verifier_window_id=None, **extra)
 
         header = {"schema": 1, "kind": "header", "cache_id": 1}
-        host_counts = dict(hits=1, misses=2, cpu=1, bytes=32)
+        selected = [2, 2, 4, 7]
+        host_counts = dict(hits=1, misses=len(set(selected)) - 1, cpu=1, bytes=24 + 8)
         rows = [
             row("submission_begin", 1, 1, graph_kind=0, width=3, sequences=2),
             row("host_plan", 2, 1, logical_layer=7, physical_layer=3, group=0, device=0, width=2,
-                n_used=2, routed=4, unique_selected=3, small=True, host_memory=True, reader=False,
+                n_used=2, routed=len(selected), unique_selected=len(set(selected)), small=True, host_memory=True, reader=False,
                 counts=host_counts, **dict(zip(TIMES, range(7)))),
             row("input_side", 3, 1, logical_layer=8, physical_layer=3, group=0, in_graph=True),
             row("submission_end", 4, 1, status=0),
@@ -299,6 +300,38 @@ class Fixtures(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 validate()
             item[key] = old
+
+    def test_device_only_intervals_and_zero_cpu_sample(self):
+        header = {"schema": 1, "kind": "header", "cache_id": 1}
+        rows = []
+        for interval in (1, 2):
+            envelope = dict(cache_id=1, submission_id=None, request_id=None, verifier_window_id=None)
+            rows.append(dict(envelope, kind="device_interval", ordinal=len(rows) + 1, group=0,
+                             interval=interval, counts=dict(hits=1, misses=1, cpu=0, bytes=64)))
+            rows.append(dict(envelope, kind="pool_sample", ordinal=len(rows) + 1, cpu=interval - 1))
+        summary = dict(kind="summary", cache_id=1, retained=4, attempted=4, dropped=0, unscoped=4,
+                       complete=True, small=dict(hits=2, misses=3, cpu=1, bytes=128),
+                       large=zero_counts(), copy=zero_counts())
+        self.assertEqual(trace(map(json.dumps, [header, *rows, summary]))["host_plans"], 0)
+        rows[2]["interval"] = 1
+        with self.assertRaisesRegex(ValueError, "invalid interval"):
+            trace(map(json.dumps, [header, *rows, summary]))
+
+    def test_paired_equal_tokens_and_fixed_threshold(self):
+        def blocks(side):
+            return [[dict(arm=arm, side=side, token_sha256="a" * 64, tokens=128, warm_tok_seconds=1.01,
+                          startup_seconds=1.0, teardown_seconds=1.0,
+                          trace=dict(dropped=0, failed_submissions=0, host_plans=1, graph_inputs=1))
+                     for arm in ("off", "on", "on", "off")] for _ in range(5)]
+
+        result = {"host": blocks("host"), "default": blocks("graph")}
+        self.assertTrue(paired(result)["host"]["passed"])
+        for block in result["host"]:
+            block[1]["warm_tok_seconds"] = block[2]["warm_tok_seconds"] = 1.05
+        self.assertFalse(paired(result)["host"]["passed"])
+        result["host"][0][1]["token_sha256"] = "b" * 64
+        with self.assertRaisesRegex(ValueError, "different tokens"):
+            paired(result)
 
 
 def main():
