@@ -2175,6 +2175,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gf_res_prev_active = res;
     }
 
+#ifdef LLAMA_MOE_CACHE_EVENTS
+    struct event_submission {
+        llama_moe_cache * cache;
+        uint64_t id;
+        ~event_submission() {
+            if (id) {
+                cache->end_event_submission(id, GGML_STATUS_FAILED);
+            }
+        }
+    } event{moe_cache.get(), 0};
+#endif
     // set the input data for the input tensors
     {
         //const auto t_start_us = ggml_time_us();
@@ -2184,12 +2195,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         if (ubatch.has_embd() && cparams.embeddings_input_dev) {
             ggml_backend_sched_synchronize(sched.get());
         }
+#ifdef LLAMA_MOE_CACHE_EVENTS
+        if (event.cache) {
+            event.id = event.cache->begin_event_submission(gtype, ubatch.n_tokens, ubatch.n_seqs_unq);
+        }
+#endif
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+#ifdef LLAMA_MOE_CACHE_EVENTS
+    if (event.id) {
+        event.cache->end_event_submission(event.id, status);
+        event.id = 0;
+    }
+#endif
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;

@@ -58,6 +58,9 @@ public:
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
     ~llama_moe_cache();
 
+    uint64_t begin_event_submission(int64_t graph, int64_t width, int64_t sequences) noexcept;
+    void end_event_submission(uint64_t submission, int64_t status) noexcept;
+
     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
     static bool required(const llama_model & model);
 

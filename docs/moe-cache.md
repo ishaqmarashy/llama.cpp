@@ -1,5 +1,23 @@
 # MoE cache
 
+## Optional event diagnostics
+
+Build with `-DLLAMA_MOE_CACHE_EVENTS=ON` and set `LLAMA_MOE_CACHE_EVENTS_DIR` to an existing local directory. Each cache reserves at most 8 MiB for 32,768 rows and writes a new JSONL file at shutdown. An unset or empty directory variable disables recording. The native `LLAMA_MOE_CACHE_TRACE` mode takes precedence when both are set. Native MCT1 replay and execution-side selection keep their existing behavior.
+
+Schema 1 contains a header, records with cache ID and ordinal, and a summary with retained, attempted, dropped, unscoped and native totals. Only complete traces with a valid summary are usable. A submission identifies one microbatch execution, including graph reuse, with shared work counted once. Request and verifier window identities are null. A submission status describes submission, and GPU completion is outside its scope.
+
+- `host_plan` records logical and physical layer, cache group and GPU, selection width and unique counts, CPU assignments and expert and scale bytes submitted. The slot map is outside this byte count. Host timestamps are steady-clock nanoseconds relative to recorder creation and bracket the existing synchronized readback, planning, upload submission and map enqueue. These scopes can include queued work and synchronous staging.
+- `input_side` records a graph input adapter's choice. Some groups have no such input. This describes selection, without claiming completion.
+- `device_interval` records native download deltas and estimated bytes. It has no window or layer attribution. `pool_sample` records the single shared CPU counter exchange without group attribution. `cached_copy` tracks copies from already cached slots on its own accounting path.
+
+Use `python tests/check-moe-cache-events.py --trace FILE` for schema and counter checks. Host event times do not identify exposed wait, PCIe bandwidth or the effect of prefetch. A complete device-only trace can identify coverage without supplying layer timings.
+
+### Reapply on a new upstream revision
+
+Cherry-pick the recorder and fixtures first, then the adapter commit. Use `git range-diff` to review drift and run `python tests/check-moe-cache-events.py --anchors .`. The stable hooks are the host slot-map callback, its plan and enqueue order, the input adapter's side decision, the download's single CPU exchange, final downloads and the context's set-inputs/compute boundary. Recheck native count semantics if any anchor moved or changed.
+
+Build and run cache tests with the option OFF and ON before publishing. The paired runner `tests/run-moe-cache-events.py` needs separate GPU budget and an eligible, local cacheable model. The experiment branch makes no runtime overhead or speed claim until the paired output and overhead gates pass.
+
 When the experts of MoE layers stay in host memory (`-cmoe`, `-ncmoe`, `-ot`), the MoE cache keeps the most used ones in device memory for small batches (decode, speculative decoding). Large batches still upload the experts they use.
 
 The experts can also be in a CPU buffer that is not host memory, for example a buffer type of the application that reads them from a file on demand. The cache reads them with `ggml_backend_tensor_get`. The scheduler cannot read them, so every ubatch must go through the cache: `-ub` and `-np` of at most 32, a cache with `min(n_ubatch*n_expert_used, n_expert)` slots in each group of layers (see the log of the cache), and a cache size above 0. Otherwise, the context creation fails. The CPU does not compute a share of the misses. The CPU extra buffer types (repacked weights) cannot be read back, so their layers are not cached.

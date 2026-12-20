@@ -1,4 +1,7 @@
 #include "llama-moe-cache.h"
+#ifdef LLAMA_MOE_CACHE_EVENTS
+#include "llama-moe-events.h"
+#endif
 
 #include "llama-ext.h"
 #include "llama-graph.h"
@@ -1104,6 +1107,10 @@ struct llama_moe_cache::impl {
     stats stats_small; // up to 8 tokens per ubatch
     stats stats_large;
     stats stats_copy;  // experts copied from the cache for large batches
+#ifdef LLAMA_MOE_CACHE_EVENTS
+    std::unique_ptr<llama_moe_events::recorder> events;
+    uint64_t event_interval = 0;
+#endif
 
     std::vector<device> devices;
     std::vector<group> groups;
@@ -1383,6 +1390,22 @@ struct llama_moe_cache::impl {
             }
             write_trace_header(split_sum);
         }
+#ifdef LLAMA_MOE_CACHE_EVENTS
+        if (const char * dir = getenv("LLAMA_MOE_CACHE_EVENTS_DIR"); dir && *dir) {
+            if (trace) {
+                LLAMA_LOG_WARN("MoE cache events disabled while native MCT1 tracing is active\n");
+            } else {
+                try {
+                    events = llama_moe_events::recorder::open(dir);
+                } catch (...) {
+                    // Event collection is optional.
+                }
+                if (!events) {
+                    LLAMA_LOG_WARN("MoE cache events could not open the recorder\n");
+                }
+            }
+        }
+#endif
         // small ubatches look up and fill the cache within the graph (see build_lookup), but not with Hadamard-folded experts,
         // and the trace needs the selected experts on the host
         // LLAMA_MOE_CACHE_IN_GRAPH=0 keeps the lookup of the host for all ubatches
@@ -1712,6 +1735,16 @@ struct llama_moe_cache::impl {
         for (group & g : groups) {
             download(g);
         }
+#ifdef LLAMA_MOE_CACHE_EVENTS
+        if (events) {
+            auto raw = [](const stats & s) -> llama_moe_events::counts {
+                return {s.hits, s.misses, s.cpu, s.bytes};
+            };
+            if (!events->finish(raw(stats_small), raw(stats_large), raw(stats_copy))) {
+                LLAMA_LOG_WARN("MoE cache events could not write the trace\n");
+            }
+        }
+#endif
         hp.backend.reset();
         if (hp.threadpool != nullptr) {
             hp.threadpool_free(hp.threadpool);
@@ -2238,6 +2271,29 @@ struct llama_moe_cache::impl {
         stats_small.misses += n_cpu;
         stats_small.cpu    += n_cpu;
 
+#ifdef LLAMA_MOE_CACHE_EVENTS
+        if (events) {
+            if (counts[0] < g.dev.counts[0] || counts[1] < g.dev.counts[1] ||
+                    g.dev.counts[0] < 0 || g.dev.counts[1] < 0 ||
+                    event_interval == std::numeric_limits<uint64_t>::max()) {
+                events->invalidate();
+            } else {
+                llama_moe_events::record interval{llama_moe_events::kind::device_interval};
+                interval.dimensions[0] = &g - groups.data();
+                interval.interval = ++event_interval;
+                const auto misses = uint64_t(counts[1] - g.dev.counts[1]);
+                if (expert_bytes && misses > std::numeric_limits<uint64_t>::max() / expert_bytes) {
+                    events->invalidate();
+                } else {
+                    interval.totals = {uint64_t(counts[0] - g.dev.counts[0]), misses, 0, misses * expert_bytes};
+                    events->append(interval);
+                }
+            }
+            llama_moe_events::record pool{llama_moe_events::kind::pool_sample};
+            pool.totals.cpu = n_cpu;
+            events->append(pool);
+        }
+#endif
         g.dev.counts[0] = counts[0];
         g.dev.counts[1] = counts[1];
         g.dev.dev_newer = false;
@@ -2249,6 +2305,15 @@ struct llama_moe_cache::impl {
 
         void set_input(const llama_ubatch * ubatch) override {
             GGML_UNUSED(ubatch);
+#ifdef LLAMA_MOE_CACHE_EVENTS
+            if (cache->events) {
+                llama_moe_events::record side{llama_moe_events::kind::input_side};
+                const auto phys = cache->layers[logical_layer].phys_il;
+                side.dimensions = {logical_layer, phys >= 0 ? phys : logical_layer, ig};
+                side.small = in_graph;
+                cache->events->append(side);
+            }
+#endif
             if (in_graph) {
                 cache->upload(cache->groups[ig]);
             } else {
@@ -2268,6 +2333,9 @@ struct llama_moe_cache::impl {
         impl * cache;
         int32_t ig;
         bool in_graph;
+#ifdef LLAMA_MOE_CACHE_EVENTS
+        int32_t logical_layer = -1;
+#endif
         bool spare = false; // host_threads_spare when the graph was built
     };
 
@@ -2437,6 +2505,13 @@ struct llama_moe_cache::impl {
 
         stats_copy.hits  += n;
         stats_copy.bytes += ggml_nbytes(src_view);
+#ifdef LLAMA_MOE_CACHE_EVENTS
+        if (events) {
+            llama_moe_events::record cached{llama_moe_events::kind::cached_copy};
+            cached.totals = {uint64_t(n), 0, 0, ggml_nbytes(src_view)};
+            events->append(cached);
+        }
+#endif
 
         return n;
     }
@@ -2488,8 +2563,19 @@ struct llama_moe_cache::impl {
         const int64_t n_tokens = ggml_nelements(sel)/n_used;
 
         ids.resize(ggml_nelements(sel));
+#ifdef LLAMA_MOE_CACHE_EVENTS
+        llama_moe_events::record event{llama_moe_events::kind::host_plan};
+        if (events) {
+            event.timestamps[0] = events->stamp();
+        }
+#endif
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
+#ifdef LLAMA_MOE_CACHE_EVENTS
+        if (events) {
+            event.timestamps[1] = events->stamp();
+        }
+#endif
 
         if (trace != nullptr) {
             write_trace(il, n_used);
@@ -2503,9 +2589,19 @@ struct llama_moe_cache::impl {
             return (size_t) (acc >> 16);
         };
         size_t n_hit = 0;
+#ifdef LLAMA_MOE_CACHE_EVENTS
+        if (events) {
+            event.timestamps[2] = events->stamp();
+        }
+#endif
         if (!g.lru.plan(pil, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
+#ifdef LLAMA_MOE_CACHE_EVENTS
+        if (events) {
+            event.timestamps[3] = events->stamp();
+        }
+#endif
         if (has_cpu) {
             int32_t * cpu_map = (int32_t *) l.cpu_map->data;
             for (int32_t e : l.cpu_experts) {
@@ -2520,6 +2616,11 @@ struct llama_moe_cache::impl {
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
+#ifdef LLAMA_MOE_CACHE_EVENTS
+        if (events) {
+            event.timestamps[4] = events->stamp();
+        }
+#endif
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
@@ -2554,9 +2655,19 @@ struct llama_moe_cache::impl {
         }
 
         if (!uploads.empty()) {
+#ifdef LLAMA_MOE_CACHE_EVENTS
+            if (events) {
+                event.reader = true;
+            }
+#endif
             reader->upload(backend, uploads);
             uploads.clear();
         }
+#ifdef LLAMA_MOE_CACHE_EVENTS
+        if (events) {
+            event.timestamps[5] = events->stamp();
+        }
+#endif
 
         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
         st.hits   += n_hit;
@@ -2566,6 +2677,17 @@ struct llama_moe_cache::impl {
 
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+#ifdef LLAMA_MOE_CACHE_EVENTS
+        if (events) {
+            event.interval = events->stamp();
+            event.dimensions = {il, pil, l.ig, g.id, n_tokens, n_used};
+            event.host = g.host;
+            event.routed = ids.size();
+            event.small = &st == &stats_small;
+            event.totals = {n_hit, fills.size() + cpu.size(), cpu.size(), bytes};
+            events->append(event);
+        }
+#endif
 
         return true;
     }
@@ -2897,6 +3019,18 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const
 
 llama_moe_cache::~llama_moe_cache() = default;
 
+#ifdef LLAMA_MOE_CACHE_EVENTS
+uint64_t llama_moe_cache::begin_event_submission(int64_t graph, int64_t width, int64_t sequences) noexcept {
+    return pimpl->events ? pimpl->events->begin(graph, width, sequences) : 0;
+}
+
+void llama_moe_cache::end_event_submission(uint64_t submission, int64_t status) noexcept {
+    if (pimpl->events) {
+        pimpl->events->end(submission, status);
+    }
+}
+#endif
+
 bool llama_moe_cache::required(const llama_model & model) {
     for (const auto & layer : model.layers) {
         const auto experts = llama_moe_cache_layer_experts(layer);
@@ -2955,6 +3089,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     const bool in_graph = ig >= 0 && pimpl->lookup_in_graph(g, ig);
     if (ig >= 0 && pimpl->groups[ig].dev.ok) {
         auto input = std::make_unique<impl::input>(pimpl.get(), ig, in_graph);
+#ifdef LLAMA_MOE_CACHE_EVENTS
+        input->logical_layer = il;
+#endif
         input->spare = impl::host_threads_spare(g.cparams, g.ubatch.n_tokens);
         g.res->add_input(std::move(input));
     }
